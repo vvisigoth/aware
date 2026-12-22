@@ -1,0 +1,401 @@
+--- a/awake.lua
++++ b/awake.lua
+@@ -101,6 +101,51 @@
+ local active_notes = {}
+ 
+ local edit_ch = 1
++local mod_view = 2
++local lane_ids = {"one", "two", "three", "four"}
++local lane_roles = {"off", "transpose", "level", "probability", "MIDI delay"}
++local lane_labels = {"off", "pitch", "level", "prob", "delay"}
++local lanes = {one, two}
++for i=3,4 do
++  lanes[i] = {pos=0, length=i==3 and 5 or 3, data={}}
++  for j=1,16 do lanes[i].data[j]=0 end
++end
++local midi_epoch = 0
++local function role(i) return params:get("lane_role_"..i) end
++local function enabled(i) return i==1 or i==2 or role(i)>1 end
++local function focused_length()
++  return lanes[edit_ch].length
++end
++local function next_lane()
++  repeat edit_ch = (edit_ch % 4) + 1 until enabled(edit_ch)
++  if edit_ch > 1 then mod_view = edit_ch end
++end
++local function add_assignments()
++  params:add_group("lane assignments",3)
++  for i=2,4 do
++    local index = i
++    params:add{type="option", id="lane_role_"..i, name="lane "..i,
++      options=lane_roles, default=i==2 and 2 or 1,
++      action=function(v)
++        if v~=3 then engine.amp(params:get("amp")) end
++        if index>2 and v==1 and mod_view==index then
++          if edit_ch==index then edit_ch=2 end
++          mod_view=2
++        end
++      end}
++  end
++  for i=3,4 do
++    local lane, id = lanes[i], lane_ids[i]
++    params:add_group("pattern "..i,17)
++    params:add{type="number",id=id.."_length",name="length",min=1,max=16,
++      default=lane.length, action=function(x) lane.length=x end}
++    for j=1,16 do
++      local step = j
++      params:add{type="number",id=id.."_data_"..j,name="data "..j,min=0,max=8,
++        default=0,action=function(x) lane.data[step]=x end}
++    end
++  end
++end
+ local edit_pos = 1
+ 
+ snd_sel = 1
+@@ -121,10 +166,10 @@
+ end
+ 
+ function all_notes_off()
+-  if (params:get("out") == 2 or params:get("out") == 3) then
+-    for _, a in pairs(active_notes) do
+-      midi_device:note_off(a, nil, midi_channel)
+-    end
++  midi_epoch = midi_epoch + 1
++  notes_off_metro:stop()
++  for _, a in ipairs(active_notes) do
++    a.device:note_off(a.note, nil, a.channel)
+   end
+   active_notes = {}
+ end
+@@ -138,8 +183,48 @@
+ end
+ 
+ function random()
+-  for i=1,one.length do set_loop_data("one", i, math.floor(math.random()*9)) end
+-  for i=1,two.length do set_loop_data("two", i, math.floor(math.random()*9)) end
++  for i,lane in ipairs(lanes) do
++    if enabled(i) then
++      for j=1,lane.length do set_loop_data(lane_ids[i],j,math.random(0,8)) end
++    end
++  end
++end
++
++local function send_step_midi(note, velocity, delay_fraction)
++  if not midi_device then return end
++  local device, channel, epoch = midi_device, midi_channel, midi_epoch
++  local step_sec = clock.get_beat_sec()/params:get("step_div")
++  local delay = step_sec * delay_fraction
++  local gate = math.min(step_sec*params:get("note_length")*0.25,step_sec-delay)
++  local function emit()
++    if not running or epoch~=midi_epoch then return end
++    device:note_on(note,velocity,channel)
++    table.insert(active_notes,{device=device,note=note,channel=channel})
++    if delay>0 or params:get("note_length")<4 then
++      notes_off_metro:start(math.max(0.001,gate),1)
++    end
++  end
++  if delay==0 then emit() else
++    clock.run(function()
++      clock.sleep(delay)
++      emit()
++    end)
++  end
++end
++
++local function lane_values()
++  local offset, level, chance, delay, has_level = 0, 1, 1, 0, false
++  for i=2,4 do
++    local dest, value = role(i), lanes[i].data[lanes[i].pos] or 0
++    if dest==3 then has_level=true end
++    if value>0 then
++      if dest==2 then offset=offset+value
++      elseif dest==3 then level=level*value/8
++      elseif dest==4 then chance=chance*value/8
++      elseif dest==5 then delay=delay+(value-1)/8 end
++    end
++  end
++  return offset, level, chance, math.min(delay,0.875), has_level
+ end
+ 
+ function step()
+@@ -149,18 +234,16 @@
+     if running then
+       all_notes_off()
+ 
+-      one.pos = one.pos + 1
+-      if one.pos > one.length then one.pos = 1 end
+-      two.pos = two.pos + 1
+-      if two.pos > two.length then two.pos = 1 end
+-
++      for _, lane in ipairs(lanes) do lane.pos = (lane.pos % lane.length) + 1 end
+       if one.data[one.pos] > 0 then
+-        local note_num = notes[one.data[one.pos]+two.data[two.pos]]
++        local offset, level, chance, delay, has_level = lane_values()
++        local note_num = notes[math.min(#notes,one.data[one.pos]+offset)]
+         local freq = MusicUtil.note_num_to_freq(note_num + (params:get("detune")*0.01))
+         -- Trig Probablility
+-        if math.random(100) <= params:get("probability") then
++        if math.random(100) <= math.floor(params:get("probability")*chance) then
+           -- Audio engine out
+           if params:get("out") == 1 or params:get("out") == 3 then
++            if has_level then engine.amp(params:get("amp")*level) end
+             engine.hz(freq)
+           elseif params:get("out") == 4 then
+             crow.output[1].volts = (note_num-60)/12
+@@ -175,14 +258,7 @@
+ 
+           -- MIDI out
+           if (params:get("out") == 2 or params:get("out") == 3) then
+-            midi_device:note_on(note_num, 96, midi_channel)
+-            table.insert(active_notes, note_num)
+-
+-            --local note_off_time = 
+-            -- Note off timeout
+-            if params:get("note_length") < 4 then
+-              notes_off_metro:start((60 / params:get("clock_tempo") / params:get("step_div")) * params:get("note_length") * 0.25, 1)
+-            end
++            send_step_midi(note_num, math.max(1,math.floor(96*level+0.5)), delay)
+           end
+         end
+       end
+@@ -204,8 +280,8 @@
+ end
+ 
+ function reset()
+-  one.pos = 0
+-  two.pos = 0
++  all_notes_off()
++  for _, lane in ipairs(lanes) do lane.pos=0 end
+ end
+ 
+ function clock.transport.start()
+@@ -259,7 +335,7 @@
+   arc_redraw_metro:start(1 / 60)
+ 
+   
+-  params:add_separator("AWAKE")
++  params:add_separator("AWARE")
+   
+   params:add_group("outs",3)
+   params:add{type = "option", id = "out", name = "out",
+@@ -274,7 +350,7 @@
+     end}
+   params:add{type = "option", id = "midi_device", name = "midi out device",
+     options = midi_devices, default = 1,
+-    action = function(value) midi_device = midi.connect(value) end}
++    action = function(value) all_notes_off(); midi_device = midi.connect(value); midi_device.event = midi_event end}
+   
+   params:add{type = "number", id = "midi_out_channel", name = "midi out channel",
+     min = 1, max = 16, default = 1,
+@@ -354,6 +430,7 @@
+     options={"bright","medium","dim"},default=1}
+ 
+   add_pattern_params()
++  add_assignments()
+   params:default()
+   midi_device.event = midi_event
+ 
+@@ -363,61 +440,29 @@
+ end
+ 
+ function g.key(x, y, z)
+-  local grid_h = g.rows
+-  if z > 0 then
+-    if (grid_h == 8 and edit_ch == 1) or (grid_h == 16 and y <= 8) then
+-      if one.data[x] == 9-y then
+-        set_loop_data("one", x, 0)
+-      else
+-        set_loop_data("one", x, 9-y)
+-      end
+-    end
+-    if (grid_h == 8 and edit_ch == 2) or (grid_h == 16 and y > 8) then
+-      if grid_h == 16 then y = y - 8 end
+-      if two.data[x] == 9-y then
+-        set_loop_data("two", x, 0)
+-      else
+-        set_loop_data("two", x, 9-y)
+-      end
+-    end
+-    gridredraw()
+-    redraw()
+-  end
++  if z<=0 or x>16 then return end
++  local i = g.rows==16 and (y<=8 and 1 or mod_view) or edit_ch
++  local value = 8-((y-1)%8)
++  set_loop_data(lane_ids[i],x,lanes[i].data[x]==value and 0 or value)
++  gridredraw()
++  redraw()
+ end
+ 
+ function gridredraw()
+-  if not g then
+-    return
+-  end
+-
+-  local grid_h = g.rows
++  if not g then return end
+   g:all(0)
+-  local low_br = 5 - 2 * (params:get("grid_brightness") - 1)
+-  local high_br = 15 - 4 * (params:get("grid_brightness") - 1)
+-  local idle_br = 4 - params:get("grid_brightness")
+-
+-  if edit_ch == 1 or grid_h == 16 then
+-    for x = 1, 16 do
+-      if one.data[x] > 0 then g:led(x, 9-one.data[x], low_br) end
+-    end
+-    if one.pos > 0 and one.data[one.pos] > 0 then
+-      g:led(one.pos, 9-one.data[one.pos], high_br)
+-    else
+-      g:led(one.pos, 1, idle_br)
+-    end
+-  end
+-  if edit_ch == 2 or grid_h == 16 then
+-    local y_offset = 0
+-    if grid_h == 16 then y_offset = 8 end
+-    for x = 1, 16 do
+-      if two.data[x] > 0 then g:led(x, 9-two.data[x] + y_offset, low_br) end
+-    end
+-    if two.pos > 0 and two.data[two.pos] > 0 then
+-      g:led(two.pos, 9-two.data[two.pos] + y_offset, high_br)
+-    else
+-      g:led(two.pos, 1 + y_offset, idle_br)
++  local bright = params:get("grid_brightness")
++  local function draw_lane(i, y_offset)
++    local lane = lanes[i]
++    for x=1,math.min(16,g.cols or 16) do
++      local value = lane.data[x]
++      if value>0 then
++        g:led(x,9-value+y_offset,x==lane.pos and 15-4*(bright-1) or 5-2*(bright-1))
++      elseif x==lane.pos then g:led(x,1+y_offset,4-bright) end
+     end
+   end
++  if g.rows==16 then draw_lane(1,0); draw_lane(mod_view,8)
++  else draw_lane(edit_ch,0) end
+   g:refresh()
+ end
+ 
+@@ -531,21 +576,17 @@
+       if alt then
+         params:delta("probability", delta)
+       else
+-        local p = (edit_ch == 1) and one.length or two.length
++        local p = focused_length()
+         edit_pos = util.clamp(edit_pos+delta,1,p)
+       end
+     elseif n==3 then
+-      if edit_ch == 1 then
+-        params:delta("one_data_"..edit_pos, delta)
+-      else
+-        params:delta("two_data_"..edit_pos, delta)
+-      end
++      params:delta(lane_ids[edit_ch].."_data_"..edit_pos, delta)
+     end
+   elseif mode == 2 then --loop
+     if n==2 then
+       params:delta("one_length", delta)
+     elseif n==3 then
+-      params:delta("two_length", delta)
++      params:delta(lane_ids[mod_view].."_length", delta)
+     end
+   elseif mode == 3 then --sound
+     if n==2 then
+@@ -578,24 +619,21 @@
+   elseif mode == 1 then --step
+     if n==2 and z==1 then
+       if not alt==true then
+-        -- toggle edit
+-        if edit_ch == 1 then
+-          edit_ch = 2
+-          if edit_pos > two.length then edit_pos = two.length end
+-        else
+-          edit_ch = 1
+-          if edit_pos > one.length then edit_pos = one.length end
+-        end
++        next_lane()
++        edit_pos = math.min(edit_pos,focused_length())
++        gridredraw()
+       else
+-        -- clear
+-        for i=1,one.length do params:set("one_data_"..i, 0) end
+-        for i=1,two.length do params:set("two_data_"..i, 0) end
+-
++        for i,lane in ipairs(lanes) do
++          if enabled(i) then
++            for j=1,lane.length do params:set(lane_ids[i].."_data_"..j,0) end
++          end
++        end
++        gridredraw()
+       end
+     elseif n==3 and z==1 then
+       if not alt==true then
+         -- morph
+-        if edit_ch == 1 then morph(one, "one") else morph(two, "two") end
++        morph(lanes[edit_ch],lane_ids[edit_ch])
+       else
+         -- random
+         random()
+@@ -604,11 +642,9 @@
+     end
+   elseif mode == 2 then --loop
+     if n==2 and z==1 then
+-      one.pos = 0
+-      two.pos = 0
++      reset()
+     elseif n==3 and z==1 then
+-      one.pos = math.floor(math.random()*one.length)
+-      two.pos = math.floor(math.random()*two.length)
++      for _,lane in ipairs(lanes) do lane.pos=math.random(0,lane.length-1) end
+     end
+   elseif mode == 3 then --sound
+     if n==2 and z==1 then
+@@ -626,6 +662,7 @@
+ end
+ 
+ function redraw()
++  local lower = lanes[mod_view]
+   screen.clear()
+   screen.line_width(1)
+   screen.aa(0)
+@@ -648,7 +685,7 @@
+   screen.move(32,30)
+   screen.line_rel(one.length*6-2,0)
+   screen.move(32,60)
+-  screen.line_rel(two.length*6-2,0)
++  screen.line_rel(lower.length*6-2,0)
+   screen.level(mode==2 and 6 or 1)
+   screen.stroke()
+   -- steps
+@@ -658,10 +695,10 @@
+     screen.level(i == one.pos and 15 or ((edit_ch == 1 and one.data[i] > 0) and 4 or (mode==2 and 6 or 1)))
+     screen.stroke()
+   end
+-  for i=1,two.length do
+-    screen.move(26 + i*6, 60 - two.data[i]*3)
++  for i=1,lower.length do
++    screen.move(26 + i*6, 60 - lower.data[i]*3)
+     screen.line_rel(4,0)
+-    screen.level(i == two.pos and 15 or ((edit_ch == 2 and two.data[i] > 0) and 4 or (mode==2 and 6 or 1)))
++    screen.level(i == lower.pos and 15 or ((edit_ch == mod_view and lower.data[i] > 0) and 4 or (mode==2 and 6 or 1)))
+     screen.stroke()
+   end
+ 
+@@ -669,6 +706,12 @@
+   screen.move(0,10)
+   screen.text(mode_names[mode])
+ 
++  if (mode==1 and not alt) or mode==2 then
++    screen.level(edit_ch>1 and 15 or 5)
++    screen.move(0,59)
++    screen.text(tostring(mod_view).." "..lane_labels[role(mod_view)])
++  end
++
+   if mode==3 then
+     screen.level(1)
+     screen.move(0,30)
+@@ -703,4 +746,6 @@
+ end
+ 
+ function cleanup()
++  stop()
++  notes_off_metro:stop()
+ end
